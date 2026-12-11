@@ -3388,8 +3388,12 @@ function mesCerrado(ds) {
 function puedeEditarResidente(resId) {
   return nubeLista && (esAdmin() || (rol() === 'residente' && !!resId && resId === miResidenteId()));
 }
-function motivoNoPermitido() {
+function motivoNoPermitido(esSolicitud) {
   if (!nubeLista) return 'Cargando datos… espera un momento.';
+  if (esSolicitud && rol() === 'residente' && miResidenteId() && ultimoKeySol &&
+      ultimoKeySol.slice(11) === miResidenteId() && !plazoAbierto(ultimoKeySol.slice(0, 10), miResidenteId()))
+    return 'El plazo para marcar días de este mes ya se cerró. Si lo necesitas, pide al administrador que te lo amplíe.';
+  if (esSolicitud && ultimoKeySol && mesCerrado(ultimoKeySol.slice(0, 10))) return 'Ese mes está cerrado.';
   if (rol() === 'invitado') return 'Inicia sesión para editar.';
   if (rol() === 'residente' && !miResidenteId()) return 'Tu cuenta aún no está vinculada a un residente. Pídeselo al administrador.';
   return 'Solo puedes modificar tus propias solicitudes y bajas.';
@@ -3482,7 +3486,9 @@ async function nubeCargar() {
     nubeLeerTabla('config', ['id']),
     nubeLeerTabla('meses', ['anio', 'mes']),
   ]);
+  const plazos = await nubeLeerTabla('plazos', ['anio', 'mes', 'residente_id']).catch(() => []);
   state = filasAEstado({ residentes, asignaciones, solicitudes, ausencias, config, meses });
+  state.plazos = plazos;
   nubeFotoSync = foto(estadoAFilas(state));
   nubeLista = true;
   if (rol() === 'admin') await nubeCargarPerfiles();
@@ -3600,9 +3606,11 @@ function nubeGuarda(nombre, permitido, mensaje) {
   .forEach(n => nubeGuarda(n, () => esAdmin(), () => nubeLista && rol() !== 'invitado'
     ? 'Solo el administrador puede hacer esto.' : motivoNoPermitido()));
 
-const puedeSolicitud = key => puedeEditarResidente(key.slice(11)) && (esAdmin() || !mesCerrado(key.slice(0, 10)));
+let ultimoKeySol = null;
+const puedeSolicitud = key => (ultimoKeySol = key) && puedeEditarResidente(key.slice(11)) && !mesCerrado(key.slice(0, 10)) &&
+  (esAdmin() || plazoAbierto(key.slice(0, 10), key.slice(11)));
 ['toggleSolicitud', 'toggleSinGuardia', 'toggleSolicitudMobile', 'toggleSinGuardiaMobile']
-  .forEach(n => nubeGuarda(n, puedeSolicitud, motivoNoPermitido));
+  .forEach(n => nubeGuarda(n, puedeSolicitud, () => motivoNoPermitido(true)));
 
 nubeGuarda('addAusencia', () => puedeEditarResidente(currentAusResId), motivoNoPermitido);
 nubeGuarda('deleteAusencia', id => {
@@ -3625,6 +3633,8 @@ nubeGuarda('deleteAusencia', id => {
 async function nubeCargarPerfiles() {
   const { data, error } = await sbClient.from('profiles').select('*').order('nombre');
   nubePerfiles = error ? [] : data;
+  const inv = await sbClient.from('invitaciones').select('*');
+  nubeInvitaciones = inv.error ? {} : Object.fromEntries(inv.data.map(x => [x.residente_id, x.email]));
 }
 
 function renderCuentas() {
@@ -3677,6 +3687,198 @@ async function nubeActualizarPerfil(id, cambios) {
   const original = window.renderResidentes;
   window.renderResidentes = function() { original(); renderCuentas(); };
 })();
+
+
+// ---------- Plazos para marcar vacaciones y bloqueos ----------
+const MESES_NOMBRE = ['enero','febrero','marzo','abril','mayo','junio','julio','agosto','septiembre','octubre','noviembre','diciembre'];
+
+function plazoDe(anio, mes, resId) {
+  const p = state.plazos || [];
+  const propio = resId && p.find(x => x.anio === anio && x.mes === mes && x.residente_id === resId);
+  if (propio) return { limite: new Date(propio.limite), prorroga: true };
+  const general = p.find(x => x.anio === anio && x.mes === mes && x.residente_id === '*');
+  return general ? { limite: new Date(general.limite), prorroga: false } : null;
+}
+
+function plazoAbierto(ds, resId) {
+  const p = plazoDe(+ds.slice(0, 4), +ds.slice(5, 7), resId);
+  return !p || new Date() <= p.limite;
+}
+
+function fmtFechaHora(d) {
+  return d.toLocaleDateString('es-ES', { weekday: 'long', day: 'numeric', month: 'long' }) +
+    ' a las ' + d.toLocaleTimeString('es-ES', { hour: '2-digit', minute: '2-digit' });
+}
+
+// "2027-01-31T23:59" (hora local) <-> Date
+function aInputLocal(d) {
+  const z = n => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${z(d.getMonth() + 1)}-${z(d.getDate())}T${z(d.getHours())}:${z(d.getMinutes())}`;
+}
+
+function renderPlazoAviso() {
+  const sel = document.getElementById('sol-mes-sel');
+  if (!sel || !sel.value) return;
+  const [y, m] = sel.value.split('-').map(Number);
+  let el = document.getElementById('plazo-aviso');
+  if (!el) {
+    el = document.createElement('div');
+    el.id = 'plazo-aviso';
+    el.className = 'alert';
+    el.style.margin = '0 0 14px';
+    sel.closest('.toolbar-strip').after(el);
+  }
+  const yo = rol() === 'residente' ? miResidenteId() : null;
+  const p = plazoDe(y, m, yo);
+  const nombreMes = MESES_NOMBRE[m - 1] + ' ' + y;
+  if (mesCerrado(`${y}-${String(m).padStart(2, '0')}-01`)) {
+    el.style.cssText += ';background:#eef0f2;border:1px solid #d5d9de;color:#444';
+    el.textContent = `El mes de ${nombreMes} está cerrado: ya no se puede cambiar nada.`;
+  } else if (!p) {
+    el.style.cssText += ';background:var(--primary-light,#e6f2f4);border:1px solid #b9d9e0;color:#0d5b6f';
+    el.textContent = `Todavía no hay plazo fijado para ${nombreMes}: se pueden marcar días.`;
+  } else if (new Date() <= p.limite) {
+    el.style.cssText += ';background:#e9f6ec;border:1px solid #b7dfc0;color:#1d6b33';
+    el.textContent = `Puedes marcar tus vacaciones y bloqueos de ${nombreMes} hasta el ${fmtFechaHora(p.limite)}` +
+      (p.prorroga ? ' (plazo ampliado para ti).' : '.');
+  } else {
+    el.style.cssText += ';background:#fdecec;border:1px solid #f3c2c2;color:#9b1c1c';
+    el.textContent = `El plazo para ${nombreMes} terminó el ${fmtFechaHora(p.limite)}.` +
+      (rol() === 'residente' ? ' Si necesitas cambiar algo, pide al administrador que te lo amplíe.' : '');
+  }
+  renderPlazosAdmin(y, m);
+}
+
+function renderPlazosAdmin(y, m) {
+  let card = document.getElementById('plazos-admin-card');
+  if (!esAdmin()) { if (card) card.remove(); return; }
+  if (!card) {
+    card = document.createElement('div');
+    card.className = 'card solo-admin';
+    card.id = 'plazos-admin-card';
+    document.getElementById('tab-solicitudes').appendChild(card);
+  }
+  const p = state.plazos || [];
+  const general = p.find(x => x.anio === y && x.mes === m && x.residente_id === '*');
+  const filas = state.residentes.map(r => {
+    const pr = p.find(x => x.anio === y && x.mes === m && x.residente_id === r.id);
+    const ef = plazoDe(y, m, r.id);
+    const estado = !ef ? '<span style="color:var(--text-muted)">Abierto</span>'
+      : new Date() <= ef.limite ? '<span style="color:#1d6b33;font-weight:600">Abierto</span>'
+      : '<span style="color:#9b1c1c;font-weight:600">Cerrado</span>';
+    return `<tr>
+      <td style="font-weight:600;white-space:nowrap">${esc(r.nombre)} <span style="color:var(--text-muted);font-weight:400">${esc(r.anio || '')}</span></td>
+      <td>${estado}</td>
+      <td><input type="datetime-local" value="${pr ? aInputLocal(new Date(pr.limite)) : ''}"
+            onchange="guardarPlazo(${y}, ${m}, '${r.id}', this.value)"></td>
+      <td>${pr ? `<button class="btn btn-outline" style="padding:4px 10px" onclick="guardarPlazo(${y}, ${m}, '${r.id}', '')">Quitar prórroga</button>` : ''}</td>
+    </tr>`;
+  }).join('');
+  card.innerHTML = `
+    <div class="card-title"><span class="eyebrow">03</span> Plazo para marcar días · ${MESES_NOMBRE[m - 1]} ${y}</div>
+    <div class="alert alert-info" style="margin-bottom:12px">Hasta esta fecha y hora los residentes pueden marcar sus vacaciones y bloqueos de este mes. Después solo tú puedes cambiarlos. Si alguien se ha pasado, dale una prórroga solo a él en la tabla.</div>
+    <div class="form-row" style="align-items:flex-end;margin-bottom:16px">
+      <div class="form-group">
+        <label>Plazo general</label>
+        <input type="datetime-local" id="plazo-general" value="${general ? aInputLocal(new Date(general.limite)) : ''}">
+      </div>
+      <button class="btn btn-primary" onclick="guardarPlazo(${y}, ${m}, '*', document.getElementById('plazo-general').value)">Guardar plazo</button>
+      ${general ? `<button class="btn btn-outline" onclick="guardarPlazo(${y}, ${m}, '*', '')">Quitar plazo</button>` : ''}
+    </div>
+    <div style="overflow-x:auto">
+      <table class="nube-cuentas-tabla">
+        <thead><tr><th>Residente</th><th>Ahora</th><th>Prórroga personal hasta</th><th></th></tr></thead>
+        <tbody>${filas || '<tr><td colspan="4" style="text-align:center;color:var(--text-muted);padding:18px">Todavía no hay residentes.</td></tr>'}</tbody>
+      </table>
+    </div>`;
+}
+
+async function guardarPlazo(anio, mes, resId, valor) {
+  if (!esAdmin()) return;
+  let error;
+  if (valor) {
+    const limite = new Date(valor);
+    if (isNaN(limite)) { nubeAviso('Fecha no válida.', 'err'); return; }
+    ({ error } = await sbClient.from('plazos').upsert({ anio, mes, residente_id: resId, limite: limite.toISOString() }));
+  } else {
+    ({ error } = await sbClient.from('plazos').delete().eq('anio', anio).eq('mes', mes).eq('residente_id', resId));
+  }
+  if (error) { nubeAviso('No se pudo guardar el plazo: ' + error.message, 'err'); return; }
+  nubeAviso('Plazo guardado ✓', 'ok');
+  await nubeEncolar(nubeRecargar);
+}
+
+(function() {
+  const original = window.renderSolicitudes;
+  window.renderSolicitudes = function() { original(); renderPlazoAviso(); };
+})();
+
+// ---------- Admin: email de cada residente para vincular su cuenta solo ----------
+let nubeInvitaciones = {};
+function renderEmailsResidentes() {
+  const card = document.getElementById('nube-cuentas-card');
+  if (!card || !esAdmin()) return;
+  const vinculados = new Set(nubePerfiles.map(p => p.residente_id).filter(Boolean));
+  const url = location.href.split('#')[0].split('?')[0];
+  const filas = state.residentes.map(r => {
+    const tiene = vinculados.has(r.id);
+    return `<tr>
+      <td style="font-weight:600;white-space:nowrap">${esc(r.nombre)}</td>
+      <td><input type="email" value="${esc(nubeInvitaciones[r.id] || '')}" placeholder="email del residente" style="width:230px"
+            onkeydown="if(event.key==='Enter')this.blur()"
+            onchange="guardarEmailResidente('${r.id}', this.value)"></td>
+      <td>${tiene ? '<span style="color:#1d6b33;font-weight:600">Cuenta vinculada ✓</span>'
+                  : '<span style="color:var(--text-muted)">Aún sin cuenta</span>'}</td>
+    </tr>`;
+  }).join('');
+  const div = document.createElement('div');
+  div.innerHTML = `
+    <div class="card-title" style="margin-top:22px">Invitar residentes</div>
+    <div class="alert alert-info" style="margin-bottom:12px">Apunta el email de cada residente y mándale este enlace: <b>${esc(url)}</b>. Cuando cree su cuenta con ese email quedará vinculado solo, sin que tengas que hacer nada más.
+      <button class="btn btn-outline" style="padding:3px 10px;margin-left:6px" onclick="copiarInvitacion()">Copiar mensaje de invitación</button></div>
+    <div style="overflow-x:auto">
+      <table class="nube-cuentas-tabla">
+        <thead><tr><th>Residente</th><th>Email</th><th>Cuenta</th></tr></thead>
+        <tbody>${filas || '<tr><td colspan="3" style="text-align:center;color:var(--text-muted);padding:18px">Añade primero los residentes arriba.</td></tr>'}</tbody>
+      </table>
+    </div>`;
+  card.appendChild(div);
+}
+
+async function guardarEmailResidente(resId, valor) {
+  if (!esAdmin()) return;
+  const email = valor.trim().toLowerCase();
+  if (email && !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) { nubeAviso('Ese email no parece válido.', 'err'); return; }
+  const { error } = email
+    ? await sbClient.from('invitaciones').upsert({ residente_id: resId, email })
+    : await sbClient.from('invitaciones').delete().eq('residente_id', resId);
+  if (error) { nubeAviso('No se pudo guardar: ' + error.message, 'err'); return; }
+  nubeAviso('Guardado ✓', 'ok');
+  await nubeCargarPerfiles();
+  renderCuentas();
+}
+
+function copiarInvitacion() {
+  const url = location.href.split('#')[0].split('?')[0];
+  const txt = `Hola. Para las guardias usamos esta web: ${url}\n` +
+    `Entra, pulsa «Crear Cuenta» y regístrate con tu email del hospital (el mismo que me diste). ` +
+    `Después podrás marcar tus vacaciones y los días en que no quieres guardia.`;
+  navigator.clipboard.writeText(txt).then(() => nubeAviso('Mensaje copiado ✓', 'ok'),
+    () => nubeAviso('No se pudo copiar.', 'err'));
+}
+
+(function() {
+  const original = window.renderCuentas;
+  window.renderCuentas = function() { original(); renderEmailsResidentes(); };
+})();
+
+// ---------- Ver los cambios de los demás sin recargar ----------
+setInterval(() => {
+  if (document.visibilityState === 'visible' && nubeLista && !nubePendiente &&
+      !document.querySelector('.modal.open, .modal-overlay.open') &&
+      !(document.activeElement && /INPUT|SELECT|TEXTAREA/.test(document.activeElement.tagName)))
+    nubeEncolar(nubeRecargar);
+}, 60000);
 
 // ---------- Admin: subir los datos guardados en este navegador ----------
 function renderBotonMigrar() {
@@ -3735,8 +3937,8 @@ async function nubeIniciarAhora() {
 // =============================================
 // AUTENTICACIÓN (Supabase)
 // =============================================
-const SB_URL = 'https://ysxtsnlxtsqlrkccmerx.supabase.co';
-const SB_KEY = 'sb_publishable_tbWBfhVVscAmCdqVPV_MxQ_6IoP-yGV';
+const SB_URL = 'https://plnlxnfgdgnmbibvnuww.supabase.co';
+const SB_KEY = 'sb_publishable_i4FMi57KoXKyKsaIOfaRLw_FkNgDV6Y';
 const sbClient = window.supabase.createClient(SB_URL, SB_KEY);
 
 let authMode = 'login'; // 'login' | 'signup'
